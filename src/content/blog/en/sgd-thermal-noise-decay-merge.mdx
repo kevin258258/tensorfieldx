@@ -1,0 +1,198 @@
+---
+title: "Optimization Notes Before Being Optimized by LLMs (1): Thermal Noise and Averaging, A Simple Analysis of Decay and Merge"
+description: "Recovering the discarded Jensen Gap inside a local basin to connect fluctuation-dissipation, high-dimensional thermal clouds, Learning Rate Decay, WSM (Merge), and WSD's Stable phase."
+pubDate: 2026-12-01
+tags: ["Optimization", "SGD", "Training Dynamics", "WSD", "LLM"]
+lang: en
+translationKey: sgd-thermal-noise-decay-merge
+---
+
+## Introduction
+
+In Jianlin Su's [Making Deep Learning More Scientific (3): Last-Iterate Loss Convergence of SGD](https://kexue.fm/archives/11480), there is a classic convex optimization result: for a convex loss with bounded gradient second moment and a non-increasing learning rate schedule, the trajectory-averaged excess loss of SGD satisfies
+
+$$
+\frac{1}{T}\sum_{t=1}^{T} \mathbb{E}[L(\theta_t) - L(\theta^*)] \le \frac{\|\theta_1 - \theta^*\|^2}{2T\eta_T} + \frac{G^2}{2T}\sum_{t=1}^{T}\frac{\eta_t^2}{\eta_T}.
+$$
+
+To further obtain a convergence bound for the averaged iterate $\bar{\theta}_T = \frac{1}{T}\sum_{t=1}^T \theta_t$, we apply Jensen's inequality:
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \le \frac{1}{T}\sum_{t=1}^{T} \mathbb{E}[L(\theta_t) - L(\theta^*)].
+$$
+
+Plug in a constant learning rate $\eta_t \equiv \eta$, however, and the right-hand side collapses to $\frac{\|\theta_1-\theta^*\|^2}{2\eta T} + \frac{G^2\eta}{2}$. Even as $T \to \infty$, the upper bound for the averaged iterate $\bar{\theta}_T$ stays stuck with an $O(\eta)$ noise floor—as if weight averaging did nothing to reduce gradient noise, which directly contradicts both intuition and practice.
+
+The culprit is that seemingly harmless step of Jensen's inequality. It throws away the dominant piece of the exact identity—the Jensen Gap:
+
+$$
+\text{Jensen Gap} = \frac{1}{T}\sum_{t=1}^{T} L(\theta_t) - L(\bar{\theta}_T)
+$$
+
+by crudely replacing it with $\ge 0$. That uses only the sign of convexity ("curving downward"), without ever measuring how far down it actually drops.
+
+If we recover the discarded Jensen Gap, can we get a strictly sharper result?
+
+Yes. We only need one extra assumption: by the mid-to-late stage of training, the parameters have settled inside a local basin.
+
+## Steady State Inside a Basin
+
+Shift the bottom of the local basin to the origin, so $\theta^* = 0$ and $L(0) = 0$. A second-order Taylor expansion near the bottom turns the loss locally into a quadratic bowl $L(\theta) \approx \frac{1}{2}\theta^\top H\theta$, where $H = \nabla^2 L(0) \succ 0$ is the local Hessian.
+
+In practice we observe a mini-batch stochastic gradient $g_t = H\theta_t + \xi_t$, where $\xi_t$ is zero-mean gradient noise independent of the current iterate $\theta_t$, with covariance $C = \mathbb{E}[\xi_t\xi_t^\top]$. Under a constant learning rate $\eta$, one SGD step reduces to a linear dynamical system:
+
+$$
+\theta_{t+1} = \theta_t - \eta(H\theta_t + \xi_t) = (I - \eta H)\theta_t - \eta\xi_t.
+$$
+
+Physically, this is a discrete-time Ornstein-Uhlenbeck process.
+
+Tracking its covariance matrix $\Sigma_t = \mathbb{E}[\theta_t\theta_t^\top]$ directly gives
+
+$$
+\Sigma_{t+1} = (I - \eta H)\Sigma_t(I - \eta H) + \eta^2 C.
+$$
+
+Expanding the right-hand side as $\Sigma_{t+1} - \Sigma_t = -\eta(H\Sigma_t + \Sigma_t H) + \eta^2 H\Sigma_t H + \eta^2 C$ reveals the scaling asymmetry:
+
+- The dissipation term is $O(\eta)$: the restoring pull $-\eta H\theta_t$ is strictly correlated with the current position $\theta_t$, so the cross term survives and drains a fraction proportional to $\eta$ of the existing variance at each step.
+- The fluctuation term is $O(\eta^2)$: the fresh noise $-\eta\xi_t$ is independent of the current position, so its cross term vanishes in expectation and it injects new variance only quadratically as $\eta^2 C$.
+
+Once training reaches steady state ($\Sigma_{t+1} = \Sigma_t = \Sigma_\infty$), the variance drained per step balances the fresh noise injected. Dropping the higher-order term $\eta^2 H\Sigma_\infty H$ for small learning rates yields the Lyapunov equation (the fluctuation-dissipation relation in statistical physics):
+
+$$
+H\Sigma_\infty + \Sigma_\infty H \approx \eta C.
+$$
+
+Simple order-of-magnitude analysis already tells the story: an $O(\eta)$ drain must absorb an $O(\eta^2)$ injection, so the steady-state variance settles at $\Sigma_\infty \propto \eta$. Working in the eigenbasis of $H$ (with eigenvalues $\lambda_i$), the steady-state variance along each principal axis reads
+
+$$
+(\Sigma_\infty)_{ii} \approx \frac{\eta C_{ii}}{2\lambda_i}.
+$$
+
+Two clean physical takeaways follow immediately. First, as long as $\eta$ stays fixed, SGD never comes to rest at the bottom of the bowl; every coordinate retains thermal jitter of amplitude proportional to $\sqrt{\eta}$. Second, the stationary distribution is squeezed narrow along steep directions (large $\lambda_i$) and spread wide along flat directions (small $\lambda_i$).
+
+## Measure Concentration and the Thermal Cloud
+
+Start with the isotropic case: $\theta_\infty \sim \mathcal{N}(0, \tau^2 I)$, where each coordinate has standard deviation $\tau \propto \sqrt{\eta}$. The probability density $p(\theta) \propto \exp(-\|\theta\|^2 / 2\tau^2)$ is indeed highest at the origin, but the surface area of a sphere of radius $r$ grows as $r^{d-1}$. In the tug-of-war between exponential density decay and polynomial volume growth, the radial distribution $p(r) \propto r^{d-1}\exp(-r^2 / 2\tau^2)$ pushes almost all probability mass away from the origin.
+
+This is the classic high-dimensional phenomenon: nearly all mass concentrates on a thin shell.
+
+Checking the mean and variance of the squared norm gives the shell's exact scale:
+
+$$
+\mathbb{E}[\|\theta_\infty\|^2] = d\tau^2, \qquad \operatorname{Var}(\|\theta_\infty\|^2) = 2d\tau^4.
+$$
+
+Converting back to radius, the typical radius sits around $r \approx \sqrt{d}\tau \propto \sqrt{d\eta}$.
+
+Returning to a general anisotropic covariance $\Sigma_\infty$, the geometric picture is unchanged—the sphere merely stretches into a thin ellipsoidal shell aligned with the Hessian eigenbasis:
+
+$$
+\mathbb{E}[\|\theta_\infty\|^2] = \operatorname{Tr}(\Sigma_\infty), \qquad d_{\text{eff}} = \frac{(\operatorname{Tr}\Sigma_\infty)^2}{\operatorname{Tr}(\Sigma_\infty^2)}.
+$$
+
+As long as the effective dimension satisfies $d_{\text{eff}} \gg 1$, high-dimensional measure concentration still holds, and the parameter distribution remains a hollow thermal cloud.
+
+## Denoising: Decay and Merge
+
+Because late-stage checkpoints live on the surface of this hollow thermal cloud, keeping $\eta$ fixed leaves the parameters suspended partway up the bowl, carrying an $O(\eta)$ steady-state excess loss. Pushing the loss further down means removing this noise-induced offset. Around the thermal cloud, practical training uses two seemingly different yet complementary routes.
+
+The first route is Learning Rate Decay. Since $\Sigma_\infty \propto \eta$ and the cloud radius scales as $r \propto \sqrt{d_{\text{eff}}\eta}$, lowering the learning rate shrinks the thermal noise directly: as $\eta$ decreases, the $\eta^2$ noise injection falls faster than the restoring drift, forcing the entire cloud to contract inward until it collapses back to the bottom. This explains a familiar training pattern—loss plateaus under a constant learning rate and then drops steeply the moment decay begins. The model has not suddenly learned something new; the thermal cloud inflated by a large $\eta$ has simply shrunk back down.
+
+The second route is WSM (Warmup-Stable-Merge), along with SWA, EMA, and related weight-averaging methods. Instead of cooling the system immediately, it lets parameters keep wandering over the surface of the high-$\eta$ thermal cloud and then averages multiple checkpoints along the trajectory (Merge).
+
+Through the lens of the high-dimensional thermal cloud, why Merge works is almost self-evident: the cloud is hollow, so individual iterates almost never hit the bottom, yet they surround the origin from all sides of the shell. Averaging points from different directions drops their centroid $\bar{\theta}_T$ straight off the shell into the empty interior, right toward the bottom of the bowl.
+
+Thus Decay shrinks the shell itself to the bottom, while Merge keeps the shell intact and jumps directly to its centroid. Do these two only look similar intuitively, or do they match quantitatively? Next, we compute the discarded Jensen Gap explicitly.
+
+## The Centroid's Vertical Drop
+
+Write each iterate's offset from the centroid as $\delta_t = \theta_t - \bar{\theta}_T$, so $\frac{1}{T}\sum_{t=1}^T \delta_t = 0$. Rather than making a loose approximation, expand each $L(\theta_t)$ around $\bar{\theta}_T$ using the exact Taylor formula with integral remainder:
+
+$$
+L(\theta_t) = L(\bar{\theta}_T) + \nabla L(\bar{\theta}_T)^\top \delta_t + \int_0^1 (1-s)\,\delta_t^\top \nabla^2 L(\bar{\theta}_T + s\delta_t)\,\delta_t\,ds.
+$$
+
+Averaging over $t = 1, \dots, T$ cancels the first-order term identically since the offsets sum to zero. Assume the Hessian is $M$-Lipschitz inside the local basin, $\|\nabla^2 L(\theta) - H\| \le M\|\theta\|$, split the Hessian inside the integral into the constant matrix $H$ plus its local deviation, use $\int_0^1 (1-s)\,ds = \frac{1}{2}$ and $\int_0^1 s(1-s)\,ds = \frac{1}{6}$, and denote the sample covariance by $\Sigma_T = \frac{1}{T}\sum_{t=1}^T \delta_t\delta_t^\top$. This yields an exact estimate of the Jensen Gap:
+
+$$
+\text{Jensen Gap} = \frac{1}{T}\sum_{t=1}^{T} L(\theta_t) - L(\bar{\theta}_T) = \frac{1}{2}\operatorname{Tr}(H\Sigma_T) + O\!\left(\frac{M}{T}\sum_{t=1}^T \|\delta_t\|^3\right).
+$$
+
+Since single-step offsets in steady state scale as $\|\delta_t\| = O(\sqrt{\eta})$, the leading term is $O(\eta)$, whereas the remainder is $O(M\eta^{3/2})$—half an order smaller.
+
+When the averaging window is long enough that $\Sigma_T \approx \Sigma_\infty$, return to the Lyapunov equation $H\Sigma_\infty + \Sigma_\infty H \approx \eta C$. Taking the trace on both sides and using cyclic invariance $\operatorname{Tr}(H\Sigma_\infty) = \operatorname{Tr}(\Sigma_\infty H)$ immediately gives $2\operatorname{Tr}(H\Sigma_\infty) \approx \eta\operatorname{Tr}(C)$. Substituting back, the Hessian $H$ cancels out completely:
+
+$$
+\text{Jensen Gap} \approx \frac{1}{2}\operatorname{Tr}(H\Sigma_\infty) \approx \frac{\eta}{4}\operatorname{Tr}(C).
+$$
+
+The disappearance of curvature $H$ has a transparent physical meaning. In the eigenbasis of $H$, the steady-state variance along axis $i$ is $(\Sigma_\infty)_{ii} \approx \frac{\eta C_{ii}}{2\lambda_i}$, while its average potential energy contribution is $\frac{1}{2}\lambda_i (\Sigma_\infty)_{ii}$. Multiplying the two cancels $\lambda_i$ cleanly, leaving every direction with thermal potential energy $\frac{\eta}{4}C_{ii}$. Steep directions are squeezed narrow with high curvature; flat directions spread wide with low curvature; translated into loss height, they match exactly. This is equipartition of energy for a harmonic oscillator.
+
+Even more revealing is the comparison with the single-iterate steady-state loss. At the bottom $\theta^* = 0$ where $\nabla L(0) = 0$, applying the exact same integral-remainder Taylor expansion gives the single-point excess loss:
+
+$$
+L(\theta) - L(0) = \int_0^1 (1-s)\,\theta^\top \nabla^2 L(s\theta)\,\theta\,ds = \frac{1}{2}\theta^\top H\theta + \int_0^1 (1-s)\,\theta^\top \bigl(\nabla^2 L(s\theta) - H\bigr)\theta\,ds.
+$$
+
+Again using $\|\nabla^2 L(s\theta) - H\| \le Ms\|\theta\|$ and $\int_0^1 s(1-s)\,ds = \frac{1}{6}$, the remainder is bounded by $\frac{M}{6}\|\theta\|^3 = O(M\eta^{3/2})$. Taking expectation over the stationary distribution ($\mathbb{E}[\theta_\infty\theta_\infty^\top] = \Sigma_\infty$) gives the steady-state single-iterate excess loss:
+
+$$
+\mathbb{E}[L(\theta_\infty) - L(\theta^*)] = \frac{1}{2}\operatorname{Tr}(H\Sigma_\infty) + O(M\eta^{3/2}) \approx \frac{\eta}{4}\operatorname{Tr}(C).
+$$
+
+It matches the Jensen Gap above to the exact $O(\eta)$ leading term. What Decay eliminates by driving $\eta$ down is this $\frac{\eta}{4}\operatorname{Tr}(C)$ of steady-state thermal energy; what Merge eliminates while keeping $\eta$ fixed—the vertical drop of the centroid—is the exact same $\frac{\eta}{4}\operatorname{Tr}(C)$. Late-stage Decay and Merge are therefore equivalent to first order: both remove this $O(\eta)$ gradient noise.
+
+That exact cancellation does rely on the symmetry of the local quadratic approximation. If the real basin is steeper on one side than the other (nonzero third derivative $\nabla^3 L \neq 0$), the thermal cloud shifts asymmetrically toward the flatter side, biasing the stationary centroid away from the minimum by $O(\eta)$ and leaving an $O(\eta^2)$ offset in loss. Weight averaging cleanly wipes out the $O(\eta)$ leading noise, but not this asymmetric bias—which is why even after EMA or Merge, a short final Decay often squeezes out a bit more gain.
+
+## A Sharper Convergence Rate for Weight Averaging
+
+The previous section explained, in terms of energy and the thermal cloud, why weight averaging cancels the $O(\eta)$ stationary noise. Writing the identity from the introduction in full gives $\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] = \frac{1}{T}\sum_{t=1}^T \mathbb{E}[L(\theta_t) - L(\theta^*)] - \mathbb{E}[\text{Jensen Gap}]$. Inside the basin, using $\frac{1}{T}\sum_{t=1}^T \theta_t\theta_t^\top = \Sigma_T + \bar{\theta}_T\bar{\theta}_T^\top$ cancels $\Sigma_T$, so at finite $T$ what remains is simply the second moment of the centroid itself:
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \approx \frac{1}{2}\operatorname{Tr}\bigl(H\,\mathbb{E}[\bar{\theta}_T\bar{\theta}_T^\top]\bigr).
+$$
+
+Computing the variance of $\bar{\theta}_T$ by direct expansion is messy because consecutive iterates $\theta_t$ and $\theta_{t+1}$ are strongly correlated. A much cleaner route is to telescope the linear update $\theta_{t+1} - \theta_t = -\eta H\theta_t - \eta\xi_t$ directly from $t=1$ to $T$; the left-hand side collapses to its two endpoints:
+
+$$
+\theta_{T+1} - \theta_1 = -\eta H\sum_{t=1}^T \theta_t - \eta\sum_{t=1}^T \xi_t.
+$$
+
+Multiplying both sides by $\frac{1}{\eta T}H^{-1}$ rewrites the correlated trajectory average as a boundary term plus an average of independent white noise:
+
+$$
+\bar{\theta}_T = \frac{H^{-1}(\theta_1 - \theta_{T+1})}{\eta T} - \frac{1}{T}\sum_{t=1}^T H^{-1}\xi_t.
+$$
+
+Because the noise terms $\xi_t$ are independent with covariance $C$, the second term has covariance $\frac{1}{T}H^{-1}CH^{-1}$. Substituting into $\frac{1}{2}\operatorname{Tr}(H\,\mathbb{E}[\bar{\theta}_T\bar{\theta}_T^\top])$ recovers the convergence rate of weight averaging (the classic Polyak-Ruppert averaging result):
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \approx \text{boundary term} + \frac{\operatorname{Tr}(H^{-1}C)}{2T}.
+$$
+
+Two details here are worth pausing on.
+
+First, the remaining $\frac{\operatorname{Tr}(H^{-1}C)}{2T}$ does not contradict our earlier claim that averaging removes noise. What averaging removes is the $O(\eta)$ thermal noise caused by a large step size $\eta$; what remains is the finite-sample statistical noise over $T$ steps. Having observed only $T$ noisy mini-batches, the central limit theorem makes $O(1/T)$ an irreducible information-theoretic floor. Notably, $\eta$ vanishes completely from this term: a larger $\eta$ inflates the thermal cloud's variance by a factor of $\eta$, but it simultaneously shrinks the autocorrelation time by a factor of $\eta$, increasing the effective number of independent samples over $T$ steps to $N_{\text{eff}} \propto \eta T$ by the same factor of $\eta$, so the two cancel exactly.
+
+Second, the scaling of the boundary term depends on where averaging starts. Judging from $\frac{H^{-1}(\theta_1 - \theta_{T+1})}{\eta T}$, squaring into loss looks like $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$, but there are two distinct regimes. If $\theta_1$ starts from a fixed point at distance $O(1)$ from the bottom, the initial-memory term is indeed $O\bigl(\frac{\|\theta_1 - \theta^*\|^2}{\eta^2 T^2}\bigr)$. If instead we average over a window already inside steady state (such as a tail Merge), both $\theta_1$ and $\theta_{T+1}$ already sit on the thermal shell, so their squared norms carry an $O(\eta)$ factor that cancels one power in $\eta^2$, leaving a boundary correction of order $O\bigl(\frac{1}{\eta T^2}\bigr)$.
+
+Compare this back to the constant-learning-rate bound from the introduction after discarding the Jensen Gap, $\frac{\|\theta_1-\theta^*\|^2}{2\eta T} + \frac{G^2\eta}{2}$: not only is the $O(\eta)$ noise floor wiped out down to the optimal $O(1/T)$ statistical limit, the initial-bias decay also accelerates from $O\bigl(\frac{1}{\eta T}\bigr)$ to $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$ (and $O\bigl(\frac{1}{\eta T^2}\bigr)$ inside a steady-state window).
+
+## So, Why WSD?
+
+With the convergence rate from the previous section in front of us, the motivation for WSD (Warmup-Stable-Decay) and WSM (Warmup-Stable-Merge) to keep a long, high-learning-rate Stable phase becomes immediate.
+
+Between the two terms of the final error, the statistical noise term $\frac{\operatorname{Tr}(H^{-1}C)}{2T}$ does not depend on $\eta$; only the boundary term does—and whether starting far away at $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$ or inside a steady-state window at $O\bigl(\frac{1}{\eta T^2}\bigr)$, $\eta$ sits squarely in the denominator. Within the stability limit, keeping $\eta$ high shrinks the boundary term as fast as possible: it forgets the initialization fastest and minimizes autocorrelation time, driving the error straight toward the irreducible $O(1/T)$ statistical limit.
+
+Looking back at the traditional Cosine schedule from this vantage point, the drawback is clear: Cosine starts decaying the learning rate early in training, effectively cooling the system before the boundary term and long-range exploration have finished running their course. Once the learning rate drops too early, every subsequent step becomes markedly slower at forgetting initial bias and exploring the basin.
+
+WSD and WSM decouple fast convergence from thermal denoising:
+
+- The Stable phase keeps $\eta$ large to crush the boundary term and leave the initial offset behind quickly.
+- Denoising happens at the end: either via Merge / EMA as in WSM, pulling the shell trajectory to its centroid and wiping out the $O(\eta)$ Jensen Gap in one shot, or via a clean Decay as in WSD, manually shrinking the thermal cloud back to the bottom.
+
+As for why practice still often favors a short final Decay (or Merge followed by a short Decay), the reason is already in place: if you take a single final checkpoint without explicit averaging, Decay acts as implicit online averaging that collapses the thermal cloud to zero; even when Merge or EMA is used, basin asymmetry ($\nabla^3 L \neq 0$) still leaves an $O(\eta^2)$ centroid bias that a brief final Decay cleans up.
+
+This decoupling also brings a practical engineering bonus: because the Stable phase does not lock you into a fixed total step budget up front, you can branch off any checkpoint at any time for a short Decay (or direct Merge) to evaluate the model, rather than committing to the total training length from step one as Cosine requires.

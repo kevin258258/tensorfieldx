@@ -1,0 +1,198 @@
+---
+title: "被llm优化前的优化随笔（一）:热噪音与平均，一个对Decay和Merge的简单分析"
+description: "从被丢掉的 Jensen Gap 出发，在局部 basin 内用涨落-耗散、高维热云与差分收敛率，统一理解 Learning Rate Decay、WSM（Merge）与 WSD 的 Stable 阶段。"
+pubDate: 2026-12-01
+tags: ["Optimization", "SGD", "Training Dynamics", "WSD", "LLM"]
+lang: zh
+translationKey: sgd-thermal-noise-decay-merge
+---
+
+## 导言
+
+在苏神的[《让炼丹更科学一些（三）：SGD的终点损失收敛》](https://kexue.fm/archives/11480)看到一个非常经典的凸优化结论：在凸函数与有界梯度方差假设下，对学习率非递增的 SGD，沿轨迹的平均损失满足
+
+$$
+\frac{1}{T}\sum_{t=1}^{T} \mathbb{E}[L(\theta_t) - L(\theta^*)] \le \frac{\|\theta_1 - \theta^*\|^2}{2T\eta_T} + \frac{G^2}{2T}\sum_{t=1}^{T}\frac{\eta_t^2}{\eta_T}.
+$$
+
+为了进一步给出平均权重 $\bar{\theta}_T = \frac{1}{T}\sum_{t=1}^T \theta_t$ 的收敛保证，我们套用 Jensen 不等式：
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \le \frac{1}{T}\sum_{t=1}^{T} \mathbb{E}[L(\theta_t) - L(\theta^*)].
+$$
+
+但把结果带入学习率 $\eta_t \equiv \eta$ 的情形，就会发现右边退化成 $\frac{\|\theta_1-\theta^*\|^2}{2\eta T} + \frac{G^2\eta}{2}$。哪怕 $T \to \infty$，平均点 $\bar{\theta}_T$ 的上界里依然粘着一项 $O(\eta)$ 的噪音——仿佛做权重平均这件事，对压低梯度噪音毫无帮助，这无疑是与我们的直觉和实践违背的。
+
+问题出在那一步看似无害的 Jensen 不等式。它把等式里真正主导的那一项——Jensen Gap：
+
+$$
+\text{Jensen Gap} = \frac{1}{T}\sum_{t=1}^{T} L(\theta_t) - L(\bar{\theta}_T)
+$$
+
+粗暴地当成 $\ge 0$ 扔掉了。这相当于只利用了“凸函数往下弯”的符号信息，却完全没去算它到底弯下去多少。
+
+那么，如果我们把被扔掉的 Jensen Gap 捡回来，能不能得到一个严格更好的结果？
+
+答案是可以的。只需要额外加一个假设：到了训练中后期，参数集中落进了某个局部 basin 里。
+
+## Basin里面的稳态
+
+不妨把局部 basin 的碗底平移到原点，即令 $\theta^* = 0$、$L(0) = 0$。在碗底附近做二阶泰勒展开，损失函数局部长成一个二次碗 $L(\theta) \approx \frac{1}{2}\theta^\top H\theta$，其中 $H = \nabla^2 L(0) \succ 0$ 是局部 Hessian
+
+实际计算的是 mini-batch 随机梯度 $g_t = H\theta_t + \xi_t$，其中 $\xi_t$ 是均值为零、与当前位置 $\theta_t$ 独立、协方差为 $C = \mathbb{E}[\xi_t\xi_t^\top]$ 的梯度噪音。在常学习率 $\eta$ 下，SGD 的一步更新就退化成了一个线性动力学方程：
+
+$$
+\theta_{t+1} = \theta_t - \eta(H\theta_t + \xi_t) = (I - \eta H)\theta_t - \eta\xi_t.
+$$
+
+这在物理上就是离散时间的 Ornstein-Uhlenbeck 过程
+
+追踪它的协方差矩阵 $\Sigma_t = \mathbb{E}[\theta_t\theta_t^\top]$。直接得到
+
+$$
+\Sigma_{t+1} = (I - \eta H)\Sigma_t(I - \eta H) + \eta^2 C.
+$$
+
+把右边展开成 $\Sigma_{t+1} - \Sigma_t = -\eta(H\Sigma_t + \Sigma_t H) + \eta^2 H\Sigma_t H + \eta^2 C$，
+
+- 耗散项是 $O(\eta)$：碗壁的回拉力 $-\eta H\theta_t$ 与当前位置 $\theta_t$ 严格相关，展开后交叉项保留下来，每步按 $\eta$ 的比例抽走现有方差。
+- 涨落项是 $O(\eta^2)$：随机噪音 $-\eta\xi_t$ 与当前位置无关，交叉项期望直接抵消，只能以平方形式每步注入 $\eta^2 C$ 的新方差。
+
+当训练进入稳态（$\Sigma_{t+1} = \Sigma_t = \Sigma_\infty$），每步抽走的方差与注入的新噪音正好抵消。在学习率较小时略去高阶项 $\eta^2 H\Sigma_\infty H$，就得到了刻画稳态分布的 Lyapunov 方程（也就是统计物理里的涨落-耗散关系）：
+
+$$
+H\Sigma_\infty + \Sigma_\infty H \approx \eta C.
+$$
+
+接下来只需要简单的量级分析：$O(\eta)$ 的耗散要接住 $O(\eta^2)$ 的噪音注入，稳态方差只能自动稳定在 $\Sigma_\infty \propto \eta$。如果把视角切到 $H$ 的特征基上（特征值记为 $\lambda_i$），每个主轴方向上的稳态方差更是直接写成
+
+$$
+(\Sigma_\infty)_{ii} \approx \frac{\eta C_{ii}}{2\lambda_i}.
+$$
+
+这个式子给出了两个很干净的物理图像：第一，只要学习率 $\eta$ 不降，SGD 就永远不会停在碗底，每个维度上都会维持幅度正比于 $\sqrt{\eta}$ 的稳态热抖动；第二，稳态分布中碗壁越陡的方向（$\lambda_i$ 大），参数被压得越窄，越平坦的方向（$\lambda_i$ 小），参数铺得越宽。
+
+## 测度集中与热云
+
+先看各向同性的简单情形：$\theta_\infty \sim \mathcal{N}(0, \tau^2 I)$，其中单个坐标的标准差 $\tau \propto \sqrt{\eta}$。原点处的概率密度 $p(\theta) \propto \exp(-\|\theta\|^2 / 2\tau^2)$ 确实最高，但距原点半径为 $r$ 的球壳表面积按 $r^{d-1}$ 增长。密度指数衰减与球面体积幂次膨胀一拔河，半径分布 $p(r) \propto r^{d-1}\exp(-r^2 / 2\tau^2)$ 会把几乎所有概率质量都推离原点。
+
+也就是一个典型结论，高维下质量几乎集中在球壳上
+
+直接看模长平方的均值和方差就能看出这层壳的几何尺度：
+
+$$
+\mathbb{E}[\|\theta_\infty\|^2] = d\tau^2, \qquad \operatorname{Var}(\|\theta_\infty\|^2) = 2d\tau^4.
+$$
+
+换算回半径本身，典型半径大约在 $r \approx \sqrt{d}\tau \propto \sqrt{d\eta}$左右。
+
+回到一般各向异性的 $\Sigma_\infty$，几何图像没有本质变化，只是球壳变成沿着 Hessian 主轴拉伸的薄椭球壳：
+
+$$
+\mathbb{E}[\|\theta_\infty\|^2] = \operatorname{Tr}(\Sigma_\infty), \qquad d_{\text{eff}} = \frac{(\operatorname{Tr}\Sigma_\infty)^2}{\operatorname{Tr}(\Sigma_\infty^2)}.
+$$
+
+只要有效维度 $d_{\text{eff}} \gg 1$，高维测度集中依然成立，参数分布仍然是一团中空的热云。
+
+## 降噪与Decay&Merge
+
+既然训练后期的checkpoint 始终挂在这层中空热云表面，只要学习率 $\eta$ 不动，参数就会一直停在半山腰上，对应一份 $O(\eta)$ 稳态损失。想让 Loss 继续往下走，本质上就是消除这层梯度噪音的偏移。围绕这团热云，实际训练里有两条看似不同、实则互补的路。
+
+第一条路是 Learning Rate Decay。稳态方差满足 $\Sigma_\infty \propto \eta$，热云半径满足 $r \propto \sqrt{d_{\text{eff}}\eta}$，所以调低学习率等效于热噪音的收缩：随着 $\eta$ 减小，噪音注入按 $\eta^2$ 衰减得比回拉项更快，整团热云被迫一圈圈向内收缩，最后塌缩回碗底。这也解释了训练里常见的现象——恒定学习率下 loss 往往停在平台期，一旦开始 decay 就立刻陡降；这并不是模型突然学会了新东西，只是被大 $\eta$ 撑起的热云缩回去了。
+
+第二条路是 WSM（Warmup-Stable-Merge），以及更广义的 SWA、EMA 等权重平均方法。它并不急着降温，而是允许参数继续在较大 $\eta$ 的热云表面游走，随后把轨迹上不同时刻的多个 checkpoint 做平均（Merge）。
+
+在高维热云的图像里，Merge 为什么能 work 几乎是一目了然的：这团云是中空的，单个点几乎不可能踩到碗底，但它们分布在包裹着原点的球壳四周。把不同方位上的点取平均，得到的质心 $\bar{\theta}_T$ 会直接脱离球壳表面，落进原本空无一物的球壳内部，逼近真正的碗底。
+
+于是，Decay 是把球壳本身缩回碗底，Merge 则是保持球壳不变、直接取它的质心。它们只是在直觉上殊途同归，还是在定量上也严格对应？下一节我们把导言里丢掉的 Jensen Gap 精确算出来。
+
+## 质心中点的垂直下落
+
+记每个点相对质心的偏移为 $\delta_t = \theta_t - \bar{\theta}_T$，显然有 $\frac{1}{T}\sum_{t=1}^T \delta_t = 0$。不靠粗略近似，直接把每个 $L(\theta_t)$ 在质心 $\bar{\theta}_T$ 处写成带积分余项的精确泰勒展开：
+
+$$
+L(\theta_t) = L(\bar{\theta}_T) + \nabla L(\bar{\theta}_T)^\top \delta_t + \int_0^1 (1-s)\,\delta_t^\top \nabla^2 L(\bar{\theta}_T + s\delta_t)\,\delta_t\,ds.
+$$
+
+对 $t = 1, \dots, T$ 取平均，一次项因偏移和为零精确消去。在局部 basin 内，假设 Hessian 满足 $M$-Lipschitz 条件 $\|\nabla^2 L(\theta) - H\| \le M\|\theta\|$，将积分里的 Hessian 拆成常矩阵 $H$ 与局部变化量，利用 $\int_0^1 (1-s)\,ds = \frac{1}{2}$、$\int_0^1 s(1-s)\,ds = \frac{1}{6}$，记样本协方差 $\Sigma_T = \frac{1}{T}\sum_{t=1}^T \delta_t\delta_t^\top$，就得到精确的 Jensen Gap 估计：
+
+$$
+\text{Jensen Gap} = \frac{1}{T}\sum_{t=1}^{T} L(\theta_t) - L(\bar{\theta}_T) = \frac{1}{2}\operatorname{Tr}(H\Sigma_T) + O\!\left(\frac{M}{T}\sum_{t=1}^T \|\delta_t\|^3\right).
+$$
+
+因为稳态下单步偏移量级为 $\|\delta_t\| = O(\sqrt{\eta})$，主项是 $O(\eta)$，而余项是 $O(M\eta^{3/2})$，比主项高出半阶。
+
+当平均窗口足够长、样本协方差逼近稳态协方差 $\Sigma_T \approx \Sigma_\infty$ 时，回到第二节的 Lyapunov 方程 $H\Sigma_\infty + \Sigma_\infty H \approx \eta C$。两边同时取迹，由迹的循环不变性 $\operatorname{Tr}(H\Sigma_\infty) = \operatorname{Tr}(\Sigma_\infty H)$，直接得到 $2\operatorname{Tr}(H\Sigma_\infty) \approx \eta\operatorname{Tr}(C)$。代回上式，Hessian $H$ 竟然完全消掉了：
+
+$$
+\text{Jensen Gap} \approx \frac{1}{2}\operatorname{Tr}(H\Sigma_\infty) \approx \frac{\eta}{4}\operatorname{Tr}(C).
+$$
+
+曲率 $H$ 的消失有很直观的物理解释。在 $H$ 的特征基下，第 $i$ 个方向上的稳态方差是 $(\Sigma_\infty)_{ii} \approx \frac{\eta C_{ii}}{2\lambda_i}$，而它贡献的平均势能是 $\frac{1}{2}\lambda_i (\Sigma_\infty)_{ii}$——两者一乘，$\lambda_i$ 在分子分母里正好抵消，每个方向分摊到的热势能都是 $\frac{\eta}{4}C_{ii}$。陡的方向虽然压得窄，但曲率大；平的方向虽然铺得宽，但曲率小，折算成 Loss 高度完全一致。这就是谐振子体系里的能量均分。
+
+更重要的是对照单点稳态损失。在碗底 $\theta^* = 0$ 处满足 $\nabla L(0) = 0$，用完全相同的积分余项泰勒展开写出单点超额损失：
+
+$$
+L(\theta) - L(0) = \int_0^1 (1-s)\,\theta^\top \nabla^2 L(s\theta)\,\theta\,ds = \frac{1}{2}\theta^\top H\theta + \int_0^1 (1-s)\,\theta^\top \bigl(\nabla^2 L(s\theta) - H\bigr)\theta\,ds.
+$$
+
+同样利用 $\|\nabla^2 L(s\theta) - H\| \le Ms\|\theta\|$ 与 $\int_0^1 s(1-s)\,ds = \frac{1}{6}$，余项被 $\frac{M}{6}\|\theta\|^3 = O(M\eta^{3/2})$ 控住。对稳态分布取期望（$\mathbb{E}[\theta_\infty\theta_\infty^\top] = \Sigma_\infty$），得到单点稳态平均超额损失：
+
+$$
+\mathbb{E}[L(\theta_\infty) - L(\theta^*)] = \frac{1}{2}\operatorname{Tr}(H\Sigma_\infty) + O(M\eta^{3/2}) \approx \frac{\eta}{4}\operatorname{Tr}(C).
+$$
+
+它与上面算出的 Jensen Gap 在 $O(\eta)$ 主项上严丝合缝。这意味着，Decay 通过降低 $\eta$ 抹平的是这份 $\frac{\eta}{4}\operatorname{Tr}(C)$ 的稳态热势能；Merge 保持 $\eta$ 不动直接取平均，质心垂直下落的 Jensen Gap 也是同一份 $\frac{\eta}{4}\operatorname{Tr}(C)$。因此，后期 Decay 和 Merge 在一阶上是等价的——它们本质上都在消除这个 $O(\eta)$ 的梯度噪音。
+
+不过，这种完全抵消依赖局部二次近似的对称性。如果真实盆地一侧陡、一侧缓（存在三阶导 $\nabla^3 L \neq 0$），热云会被不对称地推向更平坦的一侧，导致稳态质心偏离碗底 $O(\eta)$，在 Loss 上留下一项 $O(\eta^2)$ 的偏移。权重平均可以干净地消掉 $O(\eta)$ 主项，却消不掉这部分不对称偏差——这也是为什么实际训练里，即便做了 EMA 或 Merge，最后补一小段短 Decay 往往还能再压出一点收益。
+
+## 权重平均收敛的更好结果
+
+上一节从能量和热云的角度说明了权重平均为什么能消掉 $O(\eta)$ 的稳态噪音。把导言里的等式写完整，$\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] = \frac{1}{T}\sum_{t=1}^T \mathbb{E}[L(\theta_t) - L(\theta^*)] - \mathbb{E}[\text{Jensen Gap}]$。在盆地里，利用恒等式 $\frac{1}{T}\sum_{t=1}^T \theta_t\theta_t^\top = \Sigma_T + \bar{\theta}_T\bar{\theta}_T^\top$，把 $\Sigma_T$ 抵消后，有限步 $T$ 下真正剩下的就是质心本身的二阶矩：
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \approx \frac{1}{2}\operatorname{Tr}\bigl(H\,\mathbb{E}[\bar{\theta}_T\bar{\theta}_T^\top]\bigr).
+$$
+
+如果直接展开 $\bar{\theta}_T$ 算方差，相邻步 $\theta_t$ 与 $\theta_{t+1}$ 高度相关，交叉项会非常繁琐。更干净的办法是直接对第二节的线性更新 $\theta_{t+1} - \theta_t = -\eta H\theta_t - \eta\xi_t$ 做差分求和：从 $t=1$ 加到 $T$，左边自动裂项相消，只剩首尾两点
+
+$$
+\theta_{T+1} - \theta_1 = -\eta H\sum_{t=1}^T \theta_t - \eta\sum_{t=1}^T \xi_t.
+$$
+
+两边同乘 $\frac{1}{\eta T}H^{-1}$，高度相关的轨迹平均就被改写成了首尾边界项加上独立白噪音的平均：
+
+$$
+\bar{\theta}_T = \frac{H^{-1}(\theta_1 - \theta_{T+1})}{\eta T} - \frac{1}{T}\sum_{t=1}^T H^{-1}\xi_t.
+$$
+
+右边第二项里的 $\xi_t$ 彼此独立、协方差为 $C$，它的协方差矩阵直接就是 $\frac{1}{T}H^{-1}CH^{-1}$。代回 $\frac{1}{2}\operatorname{Tr}(H\,\mathbb{E}[\bar{\theta}_T\bar{\theta}_T^\top])$，就得到了平均权重的收敛率（也就是经典的 Polyak-Ruppert 平均结果）：
+
+$$
+\mathbb{E}[L(\bar{\theta}_T) - L(\theta^*)] \approx \text{边界项} + \frac{\operatorname{Tr}(H^{-1}C)}{2T}.
+$$
+
+这里有两处细节
+
+第一，这里留下的 $\frac{\operatorname{Tr}(H^{-1}C)}{2T}$ 和前文“平均消除噪音”并不矛盾。前面消掉的是大步长 $\eta$ 带来的 $O(\eta)$ 热噪音；这里剩下的是有限步数 $T$ 的纯样本统计噪音——整个窗口一共只采了 $T$ 个带噪 mini-batch，按照中心极限定理，这是不可约的 $O(1/T)$ 信息论下限。有意思的是，学习率 $\eta$ 在这一项里完全消失了：大 $\eta$ 虽然把热云方差撑大了 $\eta$ 倍，但同时也把轨迹的自相关时间缩短了 $\eta$ 倍，让 $T$ 步里的有效独立样本数 $N_{\text{eff}} \propto \eta T$ 跟着放大了 $\eta$ 倍，分子分母恰好抵消。
+
+第二，边界项的量级需要区分起点位置。看表达式 $\frac{H^{-1}(\theta_1 - \theta_{T+1})}{\eta T}$，平方折算成 Loss 似乎是 $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$，但实际分成两种情况：如果 $\theta_1$ 从距离碗底 $O(1)$ 的远处固定初值出发，初值遗忘项确实是 $O\bigl(\frac{\|\theta_1 - \theta^*\|^2}{\eta^2 T^2}\bigr)$；但如果是在进入稳态后直接截取一段窗口做平均（例如尾部 Merge），此时 $\theta_1$ 和 $\theta_{T+1}$ 都已经落在热云球壳上，它们的模长平方本身自带一个 $O(\eta)$，与分母的 $\eta^2$ 抵消掉一阶后，边界修正项的真实量级是 $O\bigl(\frac{1}{\eta T^2}\bigr)$。
+
+回头对照导言里丢掉 Jensen Gap 后的常学习率界 $\frac{\|\theta_1-\theta^*\|^2}{2\eta T} + \frac{G^2\eta}{2}$：不仅 $O(\eta)$ 的噪音底被完全消掉、落到了最优的 $O(1/T)$ 样本极限，连初值衰减项也从 $O\bigl(\frac{1}{\eta T}\bigr)$ 加速到了 $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$（稳态窗口内为 $O\bigl(\frac{1}{\eta T^2}\bigr)$）。
+
+## So,why WSD?
+
+把上一节的收敛式摆在面前，WSD（Warmup-Stable-Decay）和 WSM（Warmup-Stable-Merge）之所以都偏爱一段漫长的高学习率 Stable 阶段，动机就变得非常直接。
+
+在最终误差的两项里，纯样本统计项 $\frac{\operatorname{Tr}(H^{-1}C)}{2T}$ 与学习率 $\eta$ 无关；真正受学习率控制的只有边界项——不管是远处出发的 $O\bigl(\frac{1}{\eta^2 T^2}\bigr)$，还是稳态窗口里的 $O\bigl(\frac{1}{\eta T^2}\bigr)$，学习率 $\eta$ 都稳稳坐在分母上。这意味着，只要还在数值稳定的步长范围内，把 $\eta$ 维持在高位，就是在以最快的速度压低边界项：一方面最快忘掉初始位置，另一方面把轨迹自相关时间压到最短，让误差尽快逼近不可约的 $O(1/T)$ 样本噪音下限。
+
+从这个视角回头看传统的 Cosine schedule，问题就显露出来了：Cosine 从训练早期就开始一路降学习率，相当于边界项和长程探索都还没跑透，就提前开始给系统降温。学习率一旦过早掉下来，后半程每一步消除初值记忆和探索盆地的效率都会明显变慢。
+
+而 WSD / WSM 把“快速收敛”和“消除热噪音”两件事拆开了：
+
+- Stable 阶段维持大 $\eta$，压低边界项、快速走出初始偏差。
+- 收尾阶段再降噪：要么像 WSM 那样做 Merge / EMA，把球壳上的轨迹直接拉回质心，一次性抹掉 $O(\eta)$ 的 Jensen Gap；要么像 WSD 那样接一段干净利落的 Decay，手动把热云缩回碗底。
+
+至于收尾为什么常常仍然偏好补一段短 Decay（或者 Merge + 短 Decay），前面也已经埋好了伏笔：如果不做显式平均而只取最终单点，Decay 本质上是在线隐式平均，能直接把热云压回零；即便已经做了 Merge / EMA，真实盆地的非对称性（$\nabla^3 L \neq 0$）仍会留下 $O(\eta^2)$ 的质心偏移，末尾一小段 Decay 正好把这最后一层残留偏差挤干净。
+
+顺带一提，这种解耦在工程上也带来了一个很实用的好处：因为 Stable 阶段不需要提前锁死总训练步数，训练随时可以从任意 checkpoint 分叉出去做一小段 Decay（或直接 Merge）验收当前模型，而不必像 Cosine 那样一开始就押注总步数。
